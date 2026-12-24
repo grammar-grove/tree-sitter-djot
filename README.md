@@ -32,6 +32,19 @@ mise run format
 Change `grammar.js` and add a case under `test/corpus/` for every fix. Never rewrite published history: downstream
 pins commits by SHA.
 
+## Known limitations
+
+Djot has no invalid documents, but a few inputs still give an `ERROR` node or are slow.
+
+- A list marker followed only by another marker (`- - `, `1. 1. `), where the inner item is empty.
+- A heading of only `#` and a space, followed by a line that continues it.
+- Some unbalanced brackets, braces or backticks in or right before a reference label (`[<a]:`, `[a]]{}`), and a few
+  other combinations of unclosed markup seen only in random input.
+- Parse time grows quadratically with the number of openers left unclosed in one paragraph (`_a _a _a ...`, the same
+  for `[`, `{` spans and `:`), and with very long runs of them; every opener has to stay open until the paragraph ends.
+  A thousand is quick, tens of thousands are not.
+- The tags query does not list headings or explicit ids.
+
 ## License
 
 [MIT](LICENSE), with the upstream authors' copyright retained.

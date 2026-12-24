@@ -779,10 +779,53 @@ static bool try_close_different_typed_list(Scanner *s, TSLexer *lexer,
   return false;
 }
 
+static bool is_line_end(TSLexer *lexer) {
+  return lexer->lookahead == '\n' || lexer->lookahead == '\r' || lexer->eof(lexer);
+}
+
+static void skip_blanks(Scanner *s, TSLexer *lexer) {
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+    advance(s, lexer);
+  }
+}
+
+// What may follow a div fence on its line: blanks and at most one class. ~keep
+static bool scan_div_fence_rest(Scanner *s, TSLexer *lexer) {
+  skip_blanks(s, lexer);
+  while (!is_line_end(lexer) && lexer->lookahead != ' ' && lexer->lookahead != '\t') {
+    int32_t c = lexer->lookahead;
+    if (c < 128 && !is_ascii_alnum(c) && c != '_' && c != '-') {
+      return false;
+    }
+    advance(s, lexer);
+  }
+  skip_blanks(s, lexer);
+  return is_line_end(lexer);
+}
+
+// What may follow a code fence: blanks and at most one info word, `=format` for raw blocks. ~keep
+static bool scan_code_fence_rest(Scanner *s, TSLexer *lexer) {
+  skip_blanks(s, lexer);
+  bool raw = lexer->lookahead == '=';
+  if (raw) {
+    advance(s, lexer);
+  }
+  bool has_word = false;
+  while (!is_line_end(lexer) && lexer->lookahead != ' ' && lexer->lookahead != '\t') {
+    if (lexer->lookahead == '{' || lexer->lookahead == '}' || lexer->lookahead == '=' || lexer->lookahead == '`') {
+      return false;
+    }
+    has_word = true;
+    advance(s, lexer);
+  }
+  skip_blanks(s, lexer);
+  return is_line_end(lexer) && (has_word || !raw);
+}
+
 static bool scan_div_marker(Scanner *s, TSLexer *lexer, uint8_t *colons,
                             size_t *from_top) {
   *colons = consume_chars(s, lexer, ':');
-  if (*colons < 3) {
+  if (*colons < 3 || !scan_div_fence_rest(s, lexer)) {
     return false;
   }
   *from_top = number_of_blocks_from_top(s, DIV, *colons);
@@ -901,12 +944,7 @@ static bool try_close_code_block(Scanner *s, TSLexer *lexer, uint8_t ticks) {
 }
 
 static bool try_begin_code_block(Scanner *s, TSLexer *lexer, uint8_t ticks) {
-  Block *top = peek_block(s);
-  if (top && top->type == CODE_BLOCK) {
-    return false;
-  }
   push_block(s, CODE_BLOCK, ticks);
-  lexer->mark_end(lexer);
   lexer->result_symbol = CODE_BLOCK_BEGIN;
   return true;
 }
@@ -931,8 +969,18 @@ static bool parse_backtick(Scanner *s, TSLexer *lexer,
     if (valid_symbols[BLOCK_CLOSE] && try_close_code_block(s, lexer, ticks)) {
       return true;
     }
-    if (valid_symbols[CODE_BLOCK_BEGIN] &&
-        try_begin_code_block(s, lexer, ticks)) {
+    Block *block = peek_block(s);
+    if (valid_symbols[CODE_BLOCK_BEGIN] && !(block && block->type == CODE_BLOCK)) {
+      lexer->mark_end(lexer);
+      if (scan_code_fence_rest(s, lexer)) {
+        return try_begin_code_block(s, lexer, ticks);
+      }
+      // Anything else behind the ticks makes them open verbatim text.
+      if (!valid_symbols[VERBATIM_BEGIN] || (s->state & STATE_CONSUMED_INDENT_AT_SCAN_START)) {
+        return false;
+      }
+      lexer->result_symbol = VERBATIM_BEGIN;
+      push_inline(s, VERBATIM, ticks);
       return true;
     }
   }
@@ -1585,6 +1633,11 @@ static bool parse_list_marker_or_thematic_break(
 #endif
   advance(s, lexer);
 
+  // Every use below needs a second marker or a blank; going on would count `-a--` as a break.
+  if (lexer->lookahead != marker && lexer->lookahead != ' ' && lexer->lookahead != '\t') {
+    return false;
+  }
+
   // We should prioritize a thematic break over lists.
   // We need to remember if a '- ' is found, which means we can open a list.
   bool can_be_list_marker =
@@ -1608,21 +1661,35 @@ static bool parse_list_marker_or_thematic_break(
     marker_count += consume_chars(s, lexer, marker);
     if (marker_count >= 3) {
       lexer->mark_end(lexer);
-      // Only the opening fence (where a thematic break is also valid) needs
-      // disambiguating; a leading `---` without a closing fence is a break.
-      if (can_be_thematic_break && !scan_for_frontmatter_close(s, lexer)) {
-        lexer->result_symbol = thematic_break_type;
+      // The closing fence is where no thematic break can be.
+      if (!can_be_thematic_break) {
+        lexer->result_symbol = FRONTMATTER_MARKER;
         return true;
       }
-      lexer->result_symbol = FRONTMATTER_MARKER;
-      return true;
+      // An opening fence has at most a language behind it, and a closing fence
+      // further down; without one a bare `---` is a thematic break. ~keep
+      skip_blanks(s, lexer);
+      if (is_line_end(lexer)) {
+        // Blanks belong to a thematic break, but not to the frontmatter marker.
+        lexer->mark_end(lexer);
+        bool closed = scan_for_frontmatter_close(s, lexer);
+        lexer->result_symbol = closed ? FRONTMATTER_MARKER : thematic_break_type;
+        return true;
+      }
+      if (lexer->lookahead != '-') {
+        if (!scan_code_fence_rest(s, lexer) || !scan_for_frontmatter_close(s, lexer)) {
+          return false;
+        }
+        lexer->result_symbol = FRONTMATTER_MARKER;
+        return true;
+      }
     }
   }
 
   // Check a thematic break that can span the entire line.
   if (can_be_thematic_break) {
     marker_count += consume_line_with_char_or_whitespace(s, lexer, marker);
-    if (marker_count >= 3) {
+    if (marker_count >= 3 && is_line_end(lexer)) {
       lexer->result_symbol = thematic_break_type;
       lexer->mark_end(lexer);
       return true;
@@ -1674,6 +1741,10 @@ static bool scan_verbatim_to_end_no_newline(Scanner *s, TSLexer *lexer) {
 }
 
 static bool scan_ref_def(Scanner *s, TSLexer *lexer) {
+  if (lexer->lookahead == ']') {
+    return false;
+  }
+
   // Link label in a definition can be any inline except newlines.
   while (!lexer->eof(lexer) && lexer->lookahead != ']') {
     switch (lexer->lookahead) {
@@ -1703,8 +1774,13 @@ static bool scan_ref_def(Scanner *s, TSLexer *lexer) {
   }
   advance(s, lexer);
 
-  // Don't actually have to have anything else after the colon.
-  return true;
+  // At most one destination may follow, or this is an ordinary line.
+  skip_blanks(s, lexer);
+  while (!is_line_end(lexer) && lexer->lookahead != ' ' && lexer->lookahead != '\t') {
+    advance(s, lexer);
+  }
+  skip_blanks(s, lexer);
+  return is_line_end(lexer);
 }
 
 static bool parse_ref_def_begin(Scanner *s, TSLexer *lexer,
@@ -1763,8 +1839,8 @@ static bool scan_footnote_begin(Scanner *s, TSLexer *lexer) {
   }
   advance(s, lexer);
 
-  // Don't actually have to have anything else after the colon.
-  return true;
+  // A footnote needs a blank behind the colon.
+  return lexer->lookahead == ' ' || lexer->lookahead == '\t';
 }
 
 static bool parse_footnote_begin(Scanner *s, TSLexer *lexer,
@@ -2023,21 +2099,24 @@ static bool parse_colon(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
     bool is_opener = from_top == 0;
     if (!is_opener && s->open_inline.size == 0 &&
         (lexer->lookahead == ' ' || lexer->lookahead == '\t')) {
-      while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
-        advance(s, lexer);
-      }
-      is_opener = lexer->lookahead != '\n' && lexer->lookahead != '\r' &&
-                  !lexer->eof(lexer);
+      skip_blanks(s, lexer);
+      is_opener = !is_line_end(lexer);
     }
     if (is_opener) {
+      if (!scan_div_fence_rest(s, lexer)) {
+        return false;
+      }
       lexer->result_symbol = DIV_OPENER_CHECK;
       return true;
     }
   }
 
   if (valid_symbols[DIV_BEGIN]) {
-    push_block(s, DIV, colons);
     lexer->mark_end(lexer);
+    if (!scan_div_fence_rest(s, lexer)) {
+      return false;
+    }
+    push_block(s, DIV, colons);
     lexer->result_symbol = DIV_BEGIN;
     return true;
   }
@@ -2052,10 +2131,15 @@ static bool parse_colon(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
     return false;
   }
 
+  // A closing fence has nothing but blanks behind it.
+  skip_blanks(s, lexer);
+  if (!is_line_end(lexer)) {
+    return false;
+  }
+
   if (valid_symbols[DIV_END]) {
     remove_block(s);
     // Absorb trailing whitespace so `:::  ` still closes.
-    consume_whitespace(s, lexer);
     lexer->mark_end(lexer);
     lexer->result_symbol = DIV_END;
     return true;
@@ -2196,6 +2280,7 @@ static bool scan_table_cell(Scanner *s, TSLexer *lexer, bool *separator) {
   *separator = true;
 
   bool first_char = true;
+  bool seen_dash = false;
   while (!lexer->eof(lexer)) {
     switch (lexer->lookahead) {
     case '\\':
@@ -2204,6 +2289,8 @@ static bool scan_table_cell(Scanner *s, TSLexer *lexer, bool *separator) {
       advance(s, lexer);
       break;
     case '\n':
+      // False here means text is left behind the last `|`, so this is no row. ~keep
+      *separator = first_char;
       return false;
     case '`':
       *separator = false;
@@ -2214,6 +2301,8 @@ static bool scan_table_cell(Scanner *s, TSLexer *lexer, bool *separator) {
       break;
 
     case '|':
+      // An empty cell is data, not a separator.
+      *separator = *separator && seen_dash;
       return true;
     case ':':
       advance(s, lexer);
@@ -2221,12 +2310,14 @@ static bool scan_table_cell(Scanner *s, TSLexer *lexer, bool *separator) {
       consume_whitespace(s, lexer);
       // A `:` can begin or end a separator cell.
       if (lexer->lookahead == '|') {
+        *separator = *separator && seen_dash;
         return true;
       } else if (!first_char) {
         *separator = false;
       }
       break;
     case '-':
+      seen_dash = true;
       advance(s, lexer);
       break;
     default:
@@ -2243,6 +2334,10 @@ static bool scan_table_cell(Scanner *s, TSLexer *lexer, bool *separator) {
 static bool scan_separator_row(Scanner *s, TSLexer *lexer) {
   uint8_t cell_count = 0;
   bool curr_separator;
+  if (lexer->lookahead != '|') {
+    return false;
+  }
+  advance(s, lexer);
   while (scan_table_cell(s, lexer, &curr_separator)) {
     if (!curr_separator) {
       return false;
@@ -2253,7 +2348,7 @@ static bool scan_separator_row(Scanner *s, TSLexer *lexer) {
     }
   }
 
-  if (cell_count == 0) {
+  if (cell_count == 0 || !curr_separator) {
     return false;
   }
 
@@ -2282,7 +2377,7 @@ static bool scan_table_row(Scanner *s, TSLexer *lexer, TokenType *row_type) {
     }
   }
 
-  if (cell_count == 0) {
+  if (cell_count == 0 || !curr_separator) {
     return false;
   }
 
@@ -2372,6 +2467,14 @@ static bool parse_table_cell_end(Scanner *s, TSLexer *lexer) {
   advance(s, lexer); // Consumes the `|`
   lexer->result_symbol = TABLE_CELL_END;
   lexer->mark_end(lexer);
+  // Blanks behind the last `|` of a row belong to it.
+  consume_whitespace(s, lexer);
+  if (lexer->lookahead == '\r') {
+    advance(s, lexer);
+  }
+  if (lexer->lookahead == '\n') {
+    lexer->mark_end(lexer);
+  }
   return true;
 }
 
@@ -3691,10 +3794,18 @@ bool tree_sitter_djot_external_scanner_scan(void *payload, TSLexer *lexer,
     if (parse_table_begin(s, lexer, valid_symbols)) {
       return true;
     }
+    if (valid_symbols[TABLE_ROW_BEGIN] || valid_symbols[TABLE_SEPARATOR_BEGIN] ||
+        valid_symbols[TABLE_HEADER_BEGIN]) {
+      return false;
+    }
     break;
   case '{':
     if (parse_open_curly_bracket(s, lexer, valid_symbols)) {
       return true;
+    }
+    // Having looked ahead, nothing below may match: its token would swallow the `{` and whatever follows.
+    if (valid_symbols[BLOCK_ATTRIBUTE_BEGIN] || valid_symbols[INLINE_COMMENT_BEGIN]) {
+      return false;
     }
     break;
   case '%':

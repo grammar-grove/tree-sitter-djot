@@ -28,9 +28,11 @@ export default grammar({
         $.frontmatter_marker,
         $._whitespace,
         optional(field("language", $.language)),
+        optional($._whitespace1),
         $._newline,
         field("content", $.frontmatter_content),
         $.frontmatter_marker,
+        optional($._whitespace1),
         $._newline,
       ),
     frontmatter_content: ($) => repeat1($._line),
@@ -162,7 +164,7 @@ export default grammar({
     table_separator: ($) =>
       seq(alias($._table_separator_begin, "|"), repeat($._table_cell_alignment), $._table_row_end_newline),
     table_row: ($) => seq(alias($._table_row_begin, "|"), repeat($._table_cell), $._table_row_end_newline),
-    _table_cell: ($) => seq(alias($._inline, $.table_cell), alias($._table_cell_end, "|")),
+    _table_cell: ($) => seq(optional(alias($._inline, $.table_cell)), alias($._table_cell_end, "|")),
     _table_cell_alignment: ($) =>
       seq(
         // Note that alignment appearance is already checked in the external
@@ -181,6 +183,8 @@ export default grammar({
     footnote: ($) =>
       seq(
         $._footnote_mark_begin,
+        // A footnote may be indented.
+        optional($._whitespace1),
         $.footnote_marker_begin,
         field("label", $.reference_label),
         alias("]:", $.footnote_marker_end),
@@ -211,13 +215,15 @@ export default grammar({
         field("content", alias(repeat($._block_with_heading), $.content)),
         optional($._block_quote_prefix),
         $._block_close,
-        optional(seq(alias($._div_end, $.div_marker_end), $._newline)),
+        optional(seq(alias($._div_end, $.div_marker_end), optional($._whitespace1), $._newline)),
       ),
     _div_marker_begin: ($) =>
       seq(
         $._div_opener_check,
         alias($._div_begin, $.div_marker_begin),
-        optional(seq($._whitespace1, field("class", $.class_name))),
+        // Blanks may trail the fence and the class.
+        optional($._whitespace1),
+        optional(seq(field("class", $.class_name), optional($._whitespace1))),
       ),
     class_name: ($) => $._id,
 
@@ -225,21 +231,22 @@ export default grammar({
       seq(
         alias($._code_block_begin, $.code_block_marker_begin),
         $._whitespace,
-        optional(field("language", $.language)),
+        optional(seq(field("language", $.language), optional($._whitespace1))),
         $._newline,
         optional(field("code", $.code)),
         $._block_close,
-        optional(seq(alias($._code_block_end, $.code_block_marker_end), $._newline)),
+        optional(seq(alias($._code_block_end, $.code_block_marker_end), optional($._whitespace1), $._newline)),
       ),
     raw_block: ($) =>
       seq(
         alias($._code_block_begin, $.raw_block_marker_begin),
         $._whitespace,
         field("info", $.raw_block_info),
+        optional($._whitespace1),
         $._newline,
         field("content", optional(alias($.code, $.content))),
         $._block_close,
-        optional(seq(alias($._code_block_end, $.raw_block_marker_end), $._newline)),
+        optional(seq(alias($._code_block_end, $.raw_block_marker_end), optional($._whitespace1), $._newline)),
       ),
     raw_block_info: ($) => seq(field("marker", alias("=", $.language_marker)), field("language", $.language)),
 
@@ -279,12 +286,15 @@ export default grammar({
     link_reference_definition: ($) =>
       seq(
         $._link_ref_def_mark_begin,
+        // A definition may be indented.
+        optional($._whitespace1),
         "[",
         field("label", alias($._inline, $.link_label)),
         $._link_ref_def_label_end,
         "]",
         ":",
-        optional(seq($._whitespace1, field("destination", $.link_destination))),
+        optional($._whitespace1),
+        optional(seq(field("destination", $.link_destination), optional($._whitespace1))),
         $._newline,
       ),
     link_destination: (_) => /\S+/,
@@ -559,7 +569,14 @@ export default grammar({
     _bracketed_text_begin: (_) => "[",
 
     _standalone_inline_attribute: ($) =>
-      seq($._whitespace1, prec.dynamic(2 * ELEMENT_PRECEDENCE, field("attribute", $.inline_attribute))),
+      seq(
+        $._whitespace1,
+        choice(
+          prec.dynamic(2 * ELEMENT_PRECEDENCE, field("attribute", $.inline_attribute)),
+          // A `{` that turns out to open no attribute is text.
+          $._curly_bracket_span_fallback,
+        ),
+      ),
 
     inline_attribute: ($) =>
       seq(
