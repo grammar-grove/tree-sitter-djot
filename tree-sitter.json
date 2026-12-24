@@ -1,0 +1,29 @@
+{
+  "grammars": [
+    {
+      "name": "djot",
+      "camelcase": "Djot",
+      "scope": "text.djot",
+      "path": ".",
+      "file-types": ["dj"],
+      "highlights": ["queries/highlights.scm"],
+      "injection-regex": "^djot$",
+      "injections": ["queries/injections.scm"],
+      "locals": "queries/locals.scm"
+    }
+  ],
+  "metadata": {
+    "version": "3.0.4",
+    "license": "MIT",
+    "description": "Djot grammar for tree-sitter",
+    "authors": [
+      {
+        "name": "Jonas Hietala"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/grammar-grove/tree-sitter-djot"
+    }
+  },
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json"
+}
