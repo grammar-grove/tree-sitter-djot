@@ -1,0 +1,8 @@
+| [the map][atlas] |
+{%          ^ reference.label %}
+
+| total[^tally] |
+{%       ^ reference.label %}
+
+[atlas]: https://example.org/atlas
+{% <- definition.label %}
