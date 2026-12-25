@@ -7607,3 +7607,166 @@ Table: cell with parenthesized content
     (table_row
       (table_cell)
       (table_cell))))
+
+================================================================================
+Heading continued by a lone marker
+================================================================================
+## Title
+##
+rest
+
+--------------------------------------------------------------------------------
+
+(document
+  (section
+    heading: (heading
+      marker: (marker)
+      content: (content
+        (marker)
+        (marker)))))
+
+================================================================================
+Braces that hold no attribute are text
+================================================================================
+[x]{key} and [y]{key=}
+
+--------------------------------------------------------------------------------
+
+(document
+  (paragraph))
+
+================================================================================
+Quoted attribute values over several lines
+================================================================================
+{
+ title="a long
+ value"
+ }
+Text [z]{data-x=a-b lang="c
+d"}
+
+--------------------------------------------------------------------------------
+
+(document
+  (block_attribute
+    args: (args
+      (key_value
+        key: (key)
+        value: (value))))
+  (paragraph
+    (span
+      content: (content)
+      attribute: (inline_attribute
+        (args
+          (key_value
+            key: (key)
+            value: (value))
+          (key_value
+            key: (key)
+            value: (value)))))))
+
+================================================================================
+Multiline attribute value in a block quote
+================================================================================
+> {title="a
+>    b"}
+> c
+
+--------------------------------------------------------------------------------
+
+(document
+  (block_quote
+    (block_quote_marker)
+    content: (content
+      (block_attribute
+        args: (args
+          (key_value
+            key: (key)
+            value: (value))))
+      (block_quote_marker)
+      (paragraph))))
+
+================================================================================
+A parenthesis inside a line starts no list
+================================================================================
+[a](b) [c]{.d}
+
+-(a) e
+
+--------------------------------------------------------------------------------
+
+(document
+  (paragraph
+    (inline_link
+      text: (link_text)
+      destination: (inline_link_destination))
+    (span
+      content: (content)
+      attribute: (inline_attribute
+        (args
+          (class)))))
+  (paragraph))
+
+================================================================================
+Verbatim left open at the end of a file
+================================================================================
+x `open
+--------------------------------------------------------------------------------
+
+(document
+  (paragraph
+    (verbatim
+      begin_marker: (verbatim_marker_begin)
+      content: (content)
+      end_marker: (verbatim_marker_end))))
+
+================================================================================
+Empty list item at the end of a file
+================================================================================
+- 
+--------------------------------------------------------------------------------
+
+(document
+  (list
+    (list_item
+      marker: (list_marker_dash)
+      content: (list_item_content))))
+
+================================================================================
+Closing code fence with no final newline
+================================================================================
+```
+x
+```
+--------------------------------------------------------------------------------
+
+(document
+  (code_block
+    (code_block_marker_begin)
+    code: (code)
+    (code_block_marker_end)))
+
+================================================================================
+Closing div fence with no final newline
+================================================================================
+::: a
+x
+:::
+--------------------------------------------------------------------------------
+
+(document
+  (div
+    (div_marker_begin)
+    class: (class_name)
+    content: (content
+      (paragraph))
+    (div_marker_end)))
+
+================================================================================
+Thematic break with no final newline
+================================================================================
+---
+--------------------------------------------------------------------------------
+
+(document
+  (thematic_break))

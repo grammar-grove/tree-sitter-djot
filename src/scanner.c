@@ -1,6 +1,7 @@
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/array.h"
 #include "tree_sitter/parser.h"
+#include <wctype.h>
 #include <stdio.h>
 
 // #define DJOT_SCANNER_DEBUG
@@ -229,6 +230,9 @@ typedef struct {
 
   // Parser state flags.
   uint8_t state;
+
+  // Whether this scan has read past its start and indent. Not serialized.
+  bool moved;
 } Scanner;
 
 // Tracks if a `[` starts an inline link.
@@ -414,7 +418,7 @@ static bool any_ordered_list_marker(const bool *valid_symbols) {
 }
 
 static void advance(Scanner *s, TSLexer *lexer) {
-  (void)s;
+  s->moved = true;
   lexer->advance(lexer, false);
   // Carriage returns should simply be ignored.
   if (lexer->lookahead == '\r') {
@@ -1148,6 +1152,12 @@ static bool parse_block_quote(Scanner *s, TSLexer *lexer,
       return true;
     }
     if (valid_symbols[BLOCK_QUOTE_CONTINUATION]) {
+      // In a list the blanks after the last `>` are the indent of what follows.
+      Block *top = peek_block(s);
+      if (!ending_newline && top && is_list(top->type) &&
+          marker_count == count_blocks(s, BLOCK_QUOTE)) {
+        s->indent += consume_whitespace(s, lexer);
+      }
       lexer->mark_end(lexer);
       output_block_quote_continuation(s, lexer, marker_count, ending_newline);
       return true;
@@ -1162,6 +1172,7 @@ static bool parse_block_quote(Scanner *s, TSLexer *lexer,
   //    a
   //
   // (with a space after the `>`)
+  uint8_t blanks = 0;
   if (has_marker && valid_symbols[BLOCK_QUOTE_BEGIN] && !any_open_inline) {
     bool marker_line_empty;
     if (ending_newline) {
@@ -1171,7 +1182,7 @@ static bool parse_block_quote(Scanner *s, TSLexer *lexer,
     } else {
       // The `> ` form: lookahead is at the first char after the trailing space.
       // we're at end of line.
-      consume_whitespace(s, lexer);
+      blanks = consume_whitespace(s, lexer);
       if (lexer->lookahead == '\n') {
         advance(s, lexer);
         marker_line_empty = true;
@@ -1215,6 +1226,10 @@ static bool parse_block_quote(Scanner *s, TSLexer *lexer,
   if (valid_symbols[BLOCK_QUOTE_BEGIN] && has_marker) {
     push_block(s, BLOCK_QUOTE, marker_count);
     lexer->mark_end(lexer);
+    // Blanks after the `>` count towards the indent of a list that starts here.
+    if (!ending_newline) {
+      s->indent += blanks + consume_whitespace(s, lexer);
+    }
     // It's important to always clear the stored level on newlines.
     if (ending_newline) {
       s->block_quote_level = 0;
@@ -1533,6 +1548,12 @@ static bool scan_containing_block_closing_marker(Scanner *s, TSLexer *lexer) {
   return is_div_marker_next(s, lexer) || scan_list_marker(s, lexer);
 }
 
+// What follows a list marker on its line is indented past it, so that a marker
+// there opens a nested list and not another item of this one.
+static void indent_past_marker(Scanner *s, uint32_t width) {
+  s->indent = s->indent + width < UINT8_MAX ? s->indent + width : UINT8_MAX - 1;
+}
+
 static void ensure_list_open(Scanner *s, BlockType type, uint8_t indent) {
   Block *top = peek_block(s);
   // Found a list with the same type and indent, we should continue it.
@@ -1548,11 +1569,12 @@ static void ensure_list_open(Scanner *s, BlockType type, uint8_t indent) {
 
 static bool handle_ordered_list_marker(Scanner *s, TSLexer *lexer,
                                        const bool *valid_symbols,
-                                       TokenType marker) {
+                                       TokenType marker, uint32_t column) {
   if (marker != IGNORED && valid_symbols[marker]) {
     ensure_list_open(s, list_marker_to_block(marker), s->indent + 1);
     lexer->result_symbol = marker;
     lexer->mark_end(lexer);
+    indent_past_marker(s, lexer->get_column(lexer) - column);
     return true;
   } else {
     return false;
@@ -1563,10 +1585,11 @@ static bool handle_ordered_list_marker(Scanner *s, TSLexer *lexer,
 // Returns the number of 'c' encountered (0 if any other character is
 // encountered).
 static uint8_t consume_line_with_char_or_whitespace(Scanner *s, TSLexer *lexer,
-                                                    char c) {
+                                                    char c, bool *passed) {
   uint8_t seen = 0;
   while (!lexer->eof(lexer)) {
     if (lexer->lookahead == c) {
+      *passed = true;
       ++seen;
       advance(s, lexer);
     } else if (lexer->lookahead == ' ') {
@@ -1686,9 +1709,13 @@ static bool parse_list_marker_or_thematic_break(
     }
   }
 
+  // A task box belongs to this marker only when no other marker stands between.
+  bool passed_marker = marker_count == 2;
+
   // Check a thematic break that can span the entire line.
   if (can_be_thematic_break) {
-    marker_count += consume_line_with_char_or_whitespace(s, lexer, marker);
+    marker_count += consume_line_with_char_or_whitespace(s, lexer, marker,
+                                                        &passed_marker);
     if (marker_count >= 3 && is_line_end(lexer)) {
       lexer->result_symbol = thematic_break_type;
       lexer->mark_end(lexer);
@@ -1697,9 +1724,10 @@ static bool parse_list_marker_or_thematic_break(
   }
 
   if (can_be_list_marker) {
-    if (valid_symbols[LIST_MARKER_TASK_BEGIN]) {
+    if (valid_symbols[LIST_MARKER_TASK_BEGIN] && !passed_marker) {
       if (scan_task_list_marker(s, lexer)) {
         ensure_list_open(s, LIST_TASK, s->indent + 1);
+        indent_past_marker(s, 2);
         lexer->result_symbol = LIST_MARKER_TASK_BEGIN;
         return true;
       }
@@ -1707,6 +1735,7 @@ static bool parse_list_marker_or_thematic_break(
 
     if (valid_symbols[marker_type]) {
       ensure_list_open(s, list_type, s->indent + 1);
+      indent_past_marker(s, 2);
       lexer->result_symbol = marker_type;
       return true;
     }
@@ -1916,6 +1945,7 @@ static bool parse_plus(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
   if (valid_symbols[LIST_MARKER_TASK_BEGIN]) {
     if (scan_task_list_marker(s, lexer)) {
       ensure_list_open(s, LIST_TASK, s->indent + 1);
+      indent_past_marker(s, 2);
       lexer->result_symbol = LIST_MARKER_TASK_BEGIN;
       return true;
     }
@@ -1923,6 +1953,7 @@ static bool parse_plus(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
 
   if (valid_symbols[LIST_MARKER_PLUS]) {
     ensure_list_open(s, LIST_PLUS, s->indent + 1);
+    indent_past_marker(s, 2);
     lexer->result_symbol = LIST_MARKER_PLUS;
     return true;
   }
@@ -2021,7 +2052,7 @@ static bool parse_list_item_end(Scanner *s, TSLexer *lexer,
     //   >   text
     //
     if (has_block_quote_continuation) {
-      s->indent = consume_whitespace(s, lexer);
+      s->indent += consume_whitespace(s, lexer);
       if (s->indent >= list->data) {
         lexer->mark_end(lexer);
         output_block_quote_continuation(s, lexer, block_quote_markers,
@@ -2029,6 +2060,12 @@ static bool parse_list_item_end(Scanner *s, TSLexer *lexer,
         return true;
       }
     }
+  }
+
+  // Inside a block quote the blanks after the `>` indent a marker.
+  if (block_quote_markers > 0 && !ending_newline &&
+      !has_block_quote_continuation) {
+    s->indent += consume_whitespace(s, lexer);
   }
 
   // Handle the special case of a list item following this,
@@ -2072,6 +2109,7 @@ static bool parse_colon(Scanner *s, TSLexer *lexer, const bool *valid_symbols) {
     // Found a `: `, can only be a list.
     if (valid_symbols[LIST_MARKER_DEFINITION]) {
       ensure_list_open(s, LIST_DEFINITION, s->indent + 1);
+      indent_past_marker(s, 2);
       lexer->result_symbol = LIST_MARKER_DEFINITION;
       lexer->mark_end(lexer);
       return true;
@@ -2165,6 +2203,14 @@ static bool parse_heading(Scanner *s, TSLexer *lexer,
   bool top_heading = top && top->type == HEADING;
 
   uint8_t hash_count = consume_chars(s, lexer, '#');
+
+  // A marker alone on its line continues a heading of the same level.
+  if (hash_count > 0 && valid_symbols[HEADING_CONTINUATION] && top_heading &&
+      top->data == hash_count && is_line_end(lexer)) {
+    lexer->mark_end(lexer);
+    lexer->result_symbol = HEADING_CONTINUATION;
+    return true;
+  }
 
   // We found a `# ` that can start or continue a heading.
   if (hash_count > 0 && lexer->lookahead == ' ') {
@@ -2552,18 +2598,50 @@ static bool scan_comment(Scanner *s, TSLexer *lexer, uint8_t indent,
   return false;
 }
 
+// A quoted value may run over lines, but not over a blank one.
+static bool scan_quoted(Scanner *s, TSLexer *lexer) {
+  advance(s, lexer);
+  while (!lexer->eof(lexer) && lexer->lookahead != '"') {
+    if (lexer->lookahead == '\\') {
+      advance(s, lexer);
+    } else if (lexer->lookahead == '\n') {
+      advance(s, lexer);
+      consume_whitespace(s, lexer);
+      if (lexer->lookahead == '\r') {
+        advance(s, lexer);
+      }
+      if (lexer->lookahead == '\n') {
+        return false;
+      }
+      continue;
+    }
+    advance(s, lexer);
+  }
+  if (lexer->eof(lexer)) {
+    return false;
+  }
+  advance(s, lexer);
+  return true;
+}
+
+static bool is_name_char(int32_t c) {
+  return c == '-' || c == '_' || c == ':' || iswalnum((wint_t)c);
+}
+
+static bool scan_name(Scanner *s, TSLexer *lexer) {
+  bool any_scanned = false;
+  while (is_name_char(lexer->lookahead)) {
+    any_scanned = true;
+    advance(s, lexer);
+  }
+  return any_scanned;
+}
+
 static bool scan_value(Scanner *s, TSLexer *lexer) {
   if (lexer->lookahead == '"') {
-    // First "
-    advance(s, lexer);
-    if (!scan_until_unescaped(s, lexer, '"')) {
-      return false;
-    }
-    // Last "
-    advance(s, lexer);
-    return true;
+    return scan_quoted(s, lexer);
   } else {
-    return scan_identifier(s, lexer);
+    return scan_name(s, lexer);
   }
 }
 
@@ -2645,7 +2723,7 @@ static bool parse_open_curly_bracket(Scanner *s, TSLexer *lexer,
     default:
       can_be_inline_comment = false;
       // First scan a key
-      if (!scan_identifier(s, lexer)) {
+      if (!scan_name(s, lexer)) {
         return false;
       }
       // Must have equals
@@ -3277,11 +3355,76 @@ static bool parse_image_open_check(Scanner *s, TSLexer *lexer,
 
 // Validate the `(...)` / `[ref]` / `[]` / `{...}` trailer of a bracketed
 // text. Lexer must be just past the closing `]`.
+// Whether the lookahead, just past a `{`, holds an attribute and its `}`. Text
+// that only looks like one leaves the brackets before it as text.
+static bool scan_attribute_rest(Scanner *s, TSLexer *lexer) {
+  bool line_is_blank = false;
+  while (!lexer->eof(lexer)) {
+    switch (lexer->lookahead) {
+    case '}':
+      return true;
+    case ' ':
+    case '\t':
+    case '\r':
+      advance(s, lexer);
+      continue;
+    case '>':
+      // The marker of a block quote on a continuation line.
+      advance(s, lexer);
+      continue;
+    case '\n':
+      if (line_is_blank) {
+        return false;
+      }
+      line_is_blank = true;
+      advance(s, lexer);
+      continue;
+    case '%':
+      advance(s, lexer);
+      while (!lexer->eof(lexer) && lexer->lookahead != '%' &&
+             lexer->lookahead != '}') {
+        if (lexer->lookahead == '\\') {
+          advance(s, lexer);
+        }
+        advance(s, lexer);
+      }
+      if (lexer->lookahead == '%') {
+        advance(s, lexer);
+      }
+      break;
+    case '.':
+      advance(s, lexer);
+      if (!scan_name(s, lexer)) {
+        return false;
+      }
+      break;
+    case '#':
+      advance(s, lexer);
+      while (!lexer->eof(lexer) && lexer->lookahead != '}' &&
+             !iswspace((wint_t)lexer->lookahead)) {
+        advance(s, lexer);
+      }
+      break;
+    default:
+      if (!scan_name(s, lexer) || lexer->lookahead != '=') {
+        return false;
+      }
+      advance(s, lexer);
+      if (!scan_value(s, lexer)) {
+        return false;
+      }
+      break;
+    }
+    line_is_blank = false;
+  }
+  return false;
+}
+
 static bool scan_bracketed_text_trailer(Scanner *s, TSLexer *lexer,
                                         const Inline *top) {
   if (lexer->lookahead == '{') {
     advance(s, lexer);
-    return scan_until(s, lexer, '}', top);
+    return scan_attribute_rest(s, lexer);
   }
   return scan_link_destination_or_label(s, lexer, top);
 }
@@ -3372,8 +3515,8 @@ static void update_square_bracket_lookahead_states(Scanner *s, TSLexer *lexer,
       s->state |= STATE_BRACKET_STARTS_INLINE_LINK;
     }
   } else if (lexer->lookahead == '{') {
-    // Naive attribute scan; may false-positive on invalid attributes.
-    if (scan_until(s, lexer, '}', top_inline)) {
+    advance(s, lexer);
+    if (scan_attribute_rest(s, lexer)) {
       s->state |= STATE_BRACKET_STARTS_SPAN;
     }
   }
@@ -3646,6 +3789,7 @@ bool tree_sitter_djot_external_scanner_scan(void *payload, TSLexer *lexer,
     }
   }
   bool is_newline = lexer->lookahead == '\n';
+  s->moved = false;
 
   if (is_newline) {
     s->block_quote_level = 0;
@@ -3720,6 +3864,12 @@ bool tree_sitter_djot_external_scanner_scan(void *payload, TSLexer *lexer,
   }
   if (valid_symbols[FOOTNOTE_CONTINUATION] &&
       parse_footnote_continuation(s, lexer)) {
+    return true;
+  }
+
+  // Verbatim left open also ends with a file that has no final newline.
+  if (valid_symbols[VERBATIM_END] && lexer->eof(lexer) &&
+      try_implicit_close_verbatim(s, lexer)) {
     return true;
   }
 
@@ -3876,12 +4026,15 @@ bool tree_sitter_djot_external_scanner_scan(void *payload, TSLexer *lexer,
   // Outside the switch since list-close and marker-scan can conflict.
   // Gated to skip the alphanumeric walk in inline contexts.
   TokenType ordered_list_marker = IGNORED;
-  if (any_ordered_list_marker(valid_symbols) ||
-      (valid_symbols[BLOCK_CLOSE] && find_list(s) != NULL)) {
+  // A marker starts where the scan does: `(b)` in `[a](b) c` is none.
+  if (!s->moved && (any_ordered_list_marker(valid_symbols) ||
+                    (valid_symbols[BLOCK_CLOSE] && find_list(s) != NULL))) {
+    uint32_t marker_column =
+        any_ordered_list_marker(valid_symbols) ? lexer->get_column(lexer) : 0;
     ordered_list_marker = scan_ordered_list_marker_token(s, lexer);
     if (ordered_list_marker != IGNORED &&
         handle_ordered_list_marker(s, lexer, valid_symbols,
-                                   ordered_list_marker)) {
+                                   ordered_list_marker, marker_column)) {
       return true;
     }
   }

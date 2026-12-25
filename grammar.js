@@ -77,7 +77,11 @@ export default grammar({
       ),
     _heading_content: ($) =>
       choice(
-        seq($._inline_line, repeat(seq(alias($._heading_continuation, $.marker), $._inline_line))),
+        seq(
+          $._inline_line,
+          // A continuation line may hold only the marker.
+          repeat(seq(alias($._heading_continuation, $.marker), choice($._inline_line, $._eof_or_newline))),
+        ),
         // Allow an empty heading
         $._eof_or_newline,
       ),
@@ -139,7 +143,8 @@ export default grammar({
 
     list_item_content: ($) =>
       seq(
-        $._block_with_heading,
+        // An item may be empty at the end of a file with no final newline.
+        choice($._block_with_heading, $._eof_or_newline),
         $._indented_content_spacer,
         optional(
           repeat(
@@ -211,11 +216,11 @@ export default grammar({
     div: ($) =>
       seq(
         $._div_marker_begin,
-        $._newline,
+        $._eof_or_newline,
         field("content", alias(repeat($._block_with_heading), $.content)),
         optional($._block_quote_prefix),
         $._block_close,
-        optional(seq(alias($._div_end, $.div_marker_end), optional($._whitespace1), $._newline)),
+        optional(seq(alias($._div_end, $.div_marker_end), optional($._whitespace1), $._eof_or_newline)),
       ),
     _div_marker_begin: ($) =>
       seq(
@@ -232,10 +237,10 @@ export default grammar({
         alias($._code_block_begin, $.code_block_marker_begin),
         $._whitespace,
         optional(seq(field("language", $.language), optional($._whitespace1))),
-        $._newline,
+        $._eof_or_newline,
         optional(field("code", $.code)),
         $._block_close,
-        optional(seq(alias($._code_block_end, $.code_block_marker_end), optional($._whitespace1), $._newline)),
+        optional(seq(alias($._code_block_end, $.code_block_marker_end), optional($._whitespace1), $._eof_or_newline)),
       ),
     raw_block: ($) =>
       seq(
@@ -243,18 +248,23 @@ export default grammar({
         $._whitespace,
         field("info", $.raw_block_info),
         optional($._whitespace1),
-        $._newline,
+        $._eof_or_newline,
         field("content", optional(alias($.code, $.content))),
         $._block_close,
-        optional(seq(alias($._code_block_end, $.raw_block_marker_end), optional($._whitespace1), $._newline)),
+        optional(seq(alias($._code_block_end, $.raw_block_marker_end), optional($._whitespace1), $._eof_or_newline)),
       ),
     raw_block_info: ($) => seq(field("marker", alias("=", $.language_marker)), field("language", $.language)),
 
     language: (_) => /[^\n\t \{\}=]+/,
-    code: ($) => prec.left(repeat1(seq(optional($._block_quote_prefix), $._line))),
+    // The last line of a file may have no newline.
+    code: ($) =>
+      prec.left(
+        choice(seq(repeat1(seq(optional($._block_quote_prefix), $._line)), optional($._last_line)), $._last_line),
+      ),
+    _last_line: ($) => seq(optional($._block_quote_prefix), /[^\n]*/),
     _line: ($) => seq(/[^\n]*/, $._newline),
 
-    thematic_break: ($) => seq(choice($._thematic_break_dash, $._thematic_break_star), $._newline),
+    thematic_break: ($) => seq(choice($._thematic_break_dash, $._thematic_break_star), $._eof_or_newline),
 
     block_quote: ($) =>
       seq(
@@ -280,7 +290,7 @@ export default grammar({
         field("begin_marker", alias($._verbatim_begin, $.math_marker_begin)),
         field("content", alias($._verbatim_content, $.content)),
         field("end_marker", alias($._verbatim_end, $.math_marker_end)),
-        $._newline,
+        $._eof_or_newline,
       ),
 
     link_reference_definition: ($) =>
@@ -295,7 +305,7 @@ export default grammar({
         ":",
         optional($._whitespace1),
         optional(seq(field("destination", $.link_destination), optional($._whitespace1))),
-        $._newline,
+        $._eof_or_newline,
       ),
     link_destination: (_) => /\S+/,
 
@@ -317,8 +327,9 @@ export default grammar({
     class: ($) => seq(".", alias($.class_name, "class")),
     identifier: (_) => token(seq("#", token.immediate(/[^\s\}]+/))),
     key_value: ($) => seq(field("key", $.key), "=", field("value", $.value)),
-    key: ($) => $._id,
-    value: (_) => choice(/"([^"\\\r\n]|\\[^\r\n])*"/, /\w+/),
+    key: (_) => /[\w:-]+/,
+    // A quoted value may run over lines, but not over a blank one.
+    value: (_) => choice(/"([^"\\\r\n]|\\[^\r\n]|\r?\n[ \t]*([^"\\ \t\r\n]|\\[^\r\n]))*(\r?\n[ \t]*)?"/, /[\w:-]+/),
 
     // Paragraphs are a bit special parsing wise as it's the "fallback"
     // block, where everything that doesn't fit will go.
