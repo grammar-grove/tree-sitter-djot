@@ -1312,3 +1312,48 @@ Items of a nested list inside a block quote
           marker: (list_marker_dash)
           content: (list_item_content
             (paragraph)))))))
+
+===============================================================================
+Footnote: list on the marker line, no final newline
+===============================================================================
+[^x]: - a
+--------------------------------------------------------------------------------
+
+(document
+  (footnote
+    (footnote_marker_begin)
+    label: (reference_label)
+    (footnote_marker_end)
+    content: (footnote_content
+      (list
+        (list_item
+          marker: (list_marker_dash)
+          content: (list_item_content
+            (paragraph)))))))
+
+===============================================================================
+Footnote: ordered list on the marker line, no final newline
+===============================================================================
+[^x]: 1. a
+--------------------------------------------------------------------------------
+
+(document
+  (footnote
+    (footnote_marker_begin)
+    label: (reference_label)
+    (footnote_marker_end)
+    content: (footnote_content
+      (list
+        (list_item
+          marker: (list_marker_decimal_period)
+          content: (list_item_content
+            (paragraph)))))))
+
+===============================================================================
+Span: braces holding no attribute before a bracket and parentheses
+===============================================================================
+[a]{]()
+--------------------------------------------------------------------------------
+
+(document
+  (paragraph))

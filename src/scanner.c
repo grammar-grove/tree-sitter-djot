@@ -2289,7 +2289,9 @@ static bool parse_footnote_end(Scanner *s, TSLexer *lexer) {
     return false;
   }
 
-  if (s->indent >= top->data) {
+  // At the end of the file the indent is that of the last line's last marker,
+  // which says nothing about a following line.
+  if (!lexer->eof(lexer) && s->indent >= top->data) {
     return false;
   }
 
@@ -2309,7 +2311,7 @@ static bool parse_footnote_continuation(Scanner *s, TSLexer *lexer) {
     return false;
   }
 
-  if (s->indent < footnote->data) {
+  if (lexer->eof(lexer) || s->indent < footnote->data) {
     return false;
   }
 
@@ -3424,7 +3426,13 @@ static bool scan_bracketed_text_trailer(Scanner *s, TSLexer *lexer,
                                         const Inline *top) {
   if (lexer->lookahead == '{') {
     advance(s, lexer);
-    return scan_attribute_rest(s, lexer);
+    if (scan_attribute_rest(s, lexer)) {
+      return true;
+    }
+    // Leave the lexer where a failed search for `}` would: what follows in the
+    // scan must not match in the middle of the braces.
+    scan_until(s, lexer, '}', top);
+    return false;
   }
   return scan_link_destination_or_label(s, lexer, top);
 }
